@@ -63,7 +63,7 @@ export class CodexSavedChatReader implements IAgentHostSavedChatReader {
 			: undefined;
 		throwIfCancelled(token);
 		const models = metadata && new Map([...metadata.modelsByTurnId].map(([id, model]) => [id, { id: toCodexModelSelectionId(model.modelProvider, model.modelId) }]));
-		return replayThreadToTurns(thread, models, metadata?.threadCoordinationByTurnId);
+		return replayThreadToTurns(thread, { modelsByTurnId: models, coordinationByTurnId: metadata?.threadCoordinationByTurnId });
 	}
 
 	protected async _readThread(threadId: string, token: CancellationToken): Promise<Thread> {

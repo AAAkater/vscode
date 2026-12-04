@@ -31,7 +31,7 @@ import { IProductService } from '../../../../../platform/product/common/productS
 import { ITelemetryService } from '../../../../telemetry/common/telemetry.js';
 import { NullTelemetryService } from '../../../../telemetry/common/telemetryUtils.js';
 import { AgentSession, AgentWorkingDirectoryChangedError, type AgentSignal, type IAgentChatContext, type IAgentCreateChatOptions, type IAgentCreateChatResult, type IAgentMaterializeChatEvent, fixedChatOwnerRef } from '../../../common/agent.js';
-import { buildChatUri, buildDefaultChatUri, MessageAttachmentKind, MessageKind, ResponsePartKind, SessionStatus } from '../../../common/state/sessionState.js';
+import { buildChatUri, buildDefaultChatUri, ChatOriginKind, MessageAttachmentKind, MessageKind, ResponsePartKind, SessionStatus, ToolCallStatus, ToolResultContentType } from '../../../common/state/sessionState.js';
 import { ActionType } from '../../../common/state/sessionActions.js';
 import { readUsageInfoMeta } from '../../../common/meta/agentUsageMeta.js';
 import { chatTurnComplete, chatTurnStarted } from '../../common/chatActionBuilders.js';
@@ -94,6 +94,8 @@ interface ITestWireRequest {
 		readonly serviceTier?: string | null;
 		readonly config?: Readonly<Record<string, JsonValue>>;
 		readonly includeTurns?: boolean;
+		readonly cursor?: string | null;
+		readonly itemsView?: string;
 		readonly numTurns?: number;
 		readonly lastTurnId?: string;
 		readonly beforeTurnId?: string;
@@ -5749,6 +5751,54 @@ suite('CodexAgent early subagent events', () => {
 		return { ...harness, spawn, edit };
 	}
 
+	const nativeTurn = (id: string, items: readonly object[]) => ({
+		id,
+		rootTurnId: null,
+		items,
+		itemsView: 'full' as const,
+		status: 'completed' as const,
+		error: null,
+		startedAt: 1,
+		completedAt: 2,
+		durationMs: 1,
+	});
+	const nativeThread = (id: string, cwd: string, turns: readonly object[], overrides: object = {}) => ({
+		id,
+		cwd,
+		path: null,
+		source: 'vscode' as const,
+		parentThreadId: null,
+		modelProvider: 'openai',
+		model: null,
+		turns,
+		...overrides,
+	});
+
+	async function answerThreadRead(peer: ITestPeer, threadId: string, cwd: string, turns: readonly object[], overrides: object = {}): Promise<void> {
+		const summary = await readNextRequest(peer.outbound);
+		assert.deepStrictEqual([summary.method, summary.params], ['thread/read', { threadId, includeTurns: false }]);
+		peer.push({ id: summary.id, result: { thread: nativeThread(threadId, cwd, [], overrides) } });
+		const history = await readNextRequest(peer.outbound);
+		assert.deepStrictEqual([history.method, history.params], ['thread/read', { threadId, includeTurns: true }]);
+		peer.push({ id: history.id, result: { thread: nativeThread(threadId, cwd, turns, overrides) } });
+	}
+
+	async function answerPagedThreadRead(peer: ITestPeer, threadId: string, cwd: string, pages: readonly (readonly object[])[]): Promise<void> {
+		const summary = await readNextRequest(peer.outbound);
+		assert.deepStrictEqual([summary.method, summary.params], ['thread/read', { threadId, includeTurns: false }]);
+		peer.push({ id: summary.id, result: { thread: { ...nativeThread(threadId, cwd, []), historyMode: 'paginated' } } });
+		let cursor: string | null = null;
+		for (let i = 0; i < pages.length; i++) {
+			const page = await readNextRequest(peer.outbound);
+			assert.strictEqual(page.method, 'thread/turns/list');
+			assert.strictEqual(page.params.threadId, threadId);
+			assert.strictEqual(page.params.cursor, cursor);
+			assert.strictEqual(page.params.itemsView, 'full');
+			cursor = i + 1 < pages.length ? `page-${i + 1}` : null;
+			peer.push({ id: page.id, result: { data: pages[i], nextCursor: cursor, backwardsCursor: null } });
+		}
+	}
+
 	test('replays child events that arrive before the spawnAgent call completes', async () => {
 		const harness = await startParentTurn('early-child');
 		const childActions: string[] = [];
@@ -5763,6 +5813,103 @@ suite('CodexAgent early subagent events', () => {
 		harness.spawn('spawn', 'completed', 'child-thread');
 		await timeout(0);
 		assert.deepStrictEqual(childActions, [ActionType.ChatToolCallStart, ActionType.ChatToolCallDelta, ActionType.ChatToolCallReady, ActionType.ChatToolCallContentChanged, ActionType.ChatToolCallComplete]);
+	});
+
+	test('restores subagents from paginated history and loads child transcripts on demand', async () => {
+		const parentThreadId = 'historical-subagent-parent-thread';
+		const childThreadId = 'historical-subagent-child-thread';
+		const session = AgentSession.uri('codex', parentThreadId);
+		const chat = URI.parse(buildDefaultChatUri(session));
+		const folder = URI.file('/workspace/historical-subagent-parent');
+		const agent = await createAgent(disposables);
+		const peer = disposables.add(createTestPeer());
+		connectPeer(agent, peer);
+		const parentContext = hostChatContext(session, chat);
+		await agent.materializeChat(chat, parentContext, undefined);
+
+		const nativeUser = (id: string, text: string) => ({
+			type: 'userMessage' as const,
+			id,
+			clientId: null,
+			content: [{ type: 'text' as const, text, text_elements: [] }],
+		});
+		const nativeAnswer = (id: string, text: string) => ({
+			type: 'agentMessage' as const,
+			id,
+			text,
+			phase: null,
+			memoryCitation: null,
+			delivery: null,
+			questions: null,
+		});
+		const nativeActivity = (id: string, kind: 'started' | 'completed') => ({
+			type: 'subAgentActivity' as const,
+			model: null,
+			reasoningEffort: null,
+			id,
+			kind,
+			agentThreadId: childThreadId,
+			agentPath: '/root/worker',
+		});
+		const parentPages = [
+			[nativeTurn('parent-activity-turn', [nativeActivity('child-started', 'started')])],
+			[nativeTurn('parent-turn', [
+				nativeUser('parent-input', 'Continue'),
+				nativeActivity('child-completed', 'completed'),
+				{
+					type: 'collabAgentToolCall', id: 'sibling-spawn', tool: 'spawnAgent', status: 'completed',
+					senderThreadId: parentThreadId, receiverThreadIds: ['sibling-thread'],
+					prompt: 'Check the tests', model: null, reasoningEffort: null, agentsStates: {},
+				},
+			])],
+		];
+		const readParentLinks = async () => {
+			const history = agent.chats.getMessages(chat, parentContext);
+			await answerPagedThreadRead(peer, parentThreadId, folder.fsPath, parentPages);
+			return (await history).flatMap(turn => turn.responseParts.flatMap(part => {
+				if (part.kind !== ResponsePartKind.ToolCall || part.toolCall.status !== ToolCallStatus.Completed) {
+					return [];
+				}
+				return (part.toolCall.content ?? []).flatMap(item => item.type === ToolResultContentType.Subagent ? [{
+					toolCallId: part.toolCall.toolCallId,
+					resource: item.resource,
+				}] : []);
+			}));
+		};
+
+		const links = await readParentLinks();
+		assert.strictEqual(links.length, 2);
+		const [link, sibling] = links;
+		assert.notStrictEqual(link.resource, sibling.resource);
+		assert.notStrictEqual(link.toolCallId, sibling.toolCallId);
+		assert.deepStrictEqual(await readParentLinks(), links);
+
+		await timeout(0);
+		assert.strictEqual(peer.outbound.readableLength, 0, 'reading parent history must not fetch the child');
+
+		const childChat = URI.parse(link.resource);
+		const childHistory = agent.chats.getMessages(childChat, {
+			...hostChatContext(session, childChat),
+			origin: { kind: ChatOriginKind.Tool, chat: chat.toString(), toolCallId: link.toolCallId },
+		});
+		await answerThreadRead(peer, childThreadId, folder.fsPath, [nativeTurn('child-native-turn', [
+			nativeUser('child-input', 'Inspect the parser'),
+			nativeAnswer('child-reply', 'Parser restored'),
+			nativeUser('child-followup', 'Check the parser'),
+			nativeAnswer('child-followup-reply', 'Parser checked'),
+		])], {
+			parentThreadId,
+			source: { subAgent: { thread_spawn: { parent_thread_id: parentThreadId, depth: 1, agent_path: null, agent_nickname: null, agent_role: null } } },
+		});
+
+		const childTurns = await childHistory;
+		assert.deepStrictEqual(childTurns.map(turn => ({
+			message: turn.message.text,
+			responses: turn.responseParts.flatMap(part => part.kind === ResponsePartKind.Markdown ? [part.content] : []),
+		})), [
+			{ message: 'Inspect the parser', responses: ['Parser restored'] },
+			{ message: 'Check the parser', responses: ['Parser checked'] },
+		]);
 	});
 
 	test('a replayed child edit keeps its arrival order before a sibling edit to the same file', async () => {

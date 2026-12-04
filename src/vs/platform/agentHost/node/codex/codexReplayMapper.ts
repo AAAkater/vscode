@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { groupByMap } from '../../../../base/common/collections.js';
 import { getMediaMime } from '../../../../base/common/mime.js';
 import { basename } from '../../../../base/common/path.js';
 import { hasKey } from '../../../../base/common/types.js';
@@ -11,7 +12,10 @@ import { generateUuid } from '../../../../base/common/uuid.js';
 import { toAgentMessageDelegationMeta } from '../../common/meta/agentMessageDelegationMeta.js';
 import { toHostSnapshotAttachmentMeta } from '../../common/meta/agentSnapshotAttachmentMeta.js';
 import { toToolCallMeta } from '../../common/meta/agentToolCallMeta.js';
+import { subagentChatUri, type ChatUriFormat } from '../../common/agentHostChatMinting.js';
+import { subagentChatTitle } from '../../common/agent.js';
 import { SessionServerToolName } from '../../common/serverToolNames.js';
+import { uuidFromSha1 } from '../../common/agentHostChatIdentity.js';
 import {
 	MessageKind,
 	MessageAttachmentKind,
@@ -58,38 +62,93 @@ import type { Turn as CodexTurn } from './protocol/generated/v2/Turn.js';
  * Produces:
  *  - `userMessage`      → opens a `Turn` with `userMessage: { text }`
  *  - `agentMessage`     → `MarkdownResponsePart` with the full text
+ *  - `reasoning`        → `ReasoningResponsePart` for each nonblank summary or text entry
  *  - `commandExecution` → completed terminal `ToolCallResponsePart`
  *  - `webSearch`        → completed web-search `ToolCallResponsePart`
  *  - `imageGeneration`  → completed image-generation `ToolCallResponsePart`
  *  - `fileChange`       → completed file-edit `ToolCallResponsePart`
  *  - thread coordination tools → completed session-link `ToolCallResponsePart`
+ *  - discovered child threads → completed subagent `ToolCallResponsePart`
  *  - `contextCompaction` → completed compaction `ToolCallResponsePart`
- *  - everything else    → currently dropped (reasoning/plan/mcp/collab)
+ *  - everything else    → currently dropped (plan/mcp/collab)
  *
  * Mirrors the live mapper's translation kernel — including the sandbox
  * pre-flight coalescing (see {@link codexMapAppServerEvents}) — so restored
  * sessions render identically to active ones. Each restored shell tool call is
  * also appended to `commands`, when given, with the output it shows.
  */
-export function replayThreadToTurns(
-	thread: Thread,
-	modelsByTurnId?: ReadonlyMap<string, ModelSelection>,
-	_threadCoordinationByTurnId?: ReadonlyMap<string, readonly ICodexThreadCoordinationCall[]>,
-	commands?: ICodexReplayedCommand[],
-): Turn[] {
+export function replayThreadToTurns(thread: Thread, {
+	modelsByTurnId,
+	coordinationByTurnId,
+	commands,
+	subagents,
+	segmentSubagentTurns,
+}: {
+	readonly modelsByTurnId?: ReadonlyMap<string, ModelSelection>;
+	readonly coordinationByTurnId?: ReadonlyMap<string, readonly ICodexThreadCoordinationCall[]>;
+	readonly commands?: ICodexReplayedCommand[];
+	readonly subagents?: readonly ICodexSubagentLink[];
+	/** Split a child turn at each delivered user message so follow-up requests appear separately. */
+	readonly segmentSubagentTurns?: boolean;
+} = {}): Turn[] {
 	const turns: Turn[] = [];
+	const subagentsByTurnId = subagents?.length ? groupByMap([...subagents], link => link.parentTurnId) : undefined;
 	for (const codexTurn of thread.turns ?? []) {
-		const turn = replayTurnToTurn(
-			codexTurn,
-			modelsByTurnId?.get(codexTurn.id),
-			_threadCoordinationByTurnId?.get(codexTurn.id),
-			commands,
-		);
-		if (turn) {
-			turns.push(turn);
+		const segments = segmentSubagentTurns ? segmentTurnItems(codexTurn.items ?? []) : [codexTurn.items ?? []];
+		const nativeModel = modelsByTurnId?.get(codexTurn.id);
+		const nativeCoordination = coordinationByTurnId?.get(codexTurn.id);
+		for (const [index, items] of segments.entries()) {
+			const segmentId = index === 0 ? codexTurn.id : compositeSegmentId(codexTurn.id, items[0].id);
+			const isLast = index === segments.length - 1;
+			const segmentTurn: CodexTurn = segments.length === 1 ? { ...codexTurn, items } : {
+				...codexTurn,
+				items,
+				startedAt: index === 0 ? codexTurn.startedAt : null,
+				completedAt: null,
+				durationMs: null,
+				status: isLast ? codexTurn.status : 'completed',
+				error: isLast ? codexTurn.error : null,
+			};
+			const turn = replayTurnToTurn(
+				segmentTurn,
+				modelsByTurnId?.get(segmentId) ?? nativeModel,
+				index === 0 ? nativeCoordination : undefined,
+				commands,
+				index === 0 ? subagentsByTurnId?.get(codexTurn.id) : undefined,
+			);
+			if (turn) {
+				turn.id = segmentId;
+				turns.push(turn);
+			}
 		}
 	}
 	return turns;
+}
+
+/** Each distinct input starts a segment. Keep progress that predates the first input. */
+function segmentTurnItems(items: readonly ThreadItem[]): ThreadItem[][] {
+	const segments: ThreadItem[][] = [];
+	let current: ThreadItem[] = [];
+	const seenPrompts = new Set<string>();
+	for (const item of items) {
+		if (item.type === 'userMessage') {
+			if (seenPrompts.has(item.id)) {
+				continue;
+			}
+			seenPrompts.add(item.id);
+			if (current.length > 0) {
+				segments.push(current);
+				current = [];
+			}
+		}
+		current.push(item);
+	}
+	segments.push(current);
+	return segments;
+}
+
+function compositeSegmentId(turnId: string, itemId: string): string {
+	return `${turnId}/item:${itemId.length}:${itemId}`;
 }
 
 /** A completed `commandExecution` item narrowed to its terminal fields. */
@@ -102,7 +161,149 @@ export interface ICodexReplayedCommand {
 	readonly exitCode: number | null;
 }
 
-function replayTurnToTurn(codexTurn: CodexTurn, model: ModelSelection | undefined, rolloutCoordination: readonly ICodexThreadCoordinationCall[] | undefined, commands: ICodexReplayedCommand[] | undefined): Turn | undefined {
+/** Host identity needed to reconstruct deterministic subagent links from native history. */
+export interface ICodexSubagentHistoryContext {
+	/** Exact chat whose transcript is being restored. */
+	readonly parentChat: string;
+	/** Session that owns the chat and its private child rows. */
+	readonly ownerSession: string;
+	/** Chat-URI spelling used by the owner. */
+	readonly format: ChatUriFormat;
+}
+
+/** A deterministic historical route from a parent chat to one native Codex child thread. */
+export interface ICodexSubagentLink {
+	readonly parentChat: string;
+	readonly parentThreadId: string;
+	readonly parentTurnId: string;
+	readonly childThreadId: string;
+	readonly childChat: string;
+	readonly toolCallId: string;
+	readonly title: string;
+	readonly agentName?: string;
+	readonly description?: string;
+}
+
+/** Stable host identity for a child discovered from native history. */
+function codexSubagentToolCallId(parentChat: string, childThreadId: string): string {
+	return `codex.subagent.${uuidFromSha1(`${parentChat}\0${childThreadId}`)}`;
+}
+
+/**
+ * Collects one historical route per native child thread. Explicit `spawnAgent` collab rows win over activity rows;
+ * activity rows supply older children that never recorded a collab item. Repeated rows across turns or history pages
+ * are folded by child thread id, and the host chat identity is derived only from the parent chat and that native id.
+ */
+export function collectCodexSubagentLinks(thread: Thread, context: ICodexSubagentHistoryContext): ICodexSubagentLink[] {
+	interface ICandidate {
+		readonly link: ICodexSubagentLink;
+		readonly source: 'collab' | 'activity';
+		readonly started: boolean;
+	}
+
+	const candidates = new Map<string, ICandidate>();
+	const remember = (childThreadId: string, candidate: ICandidate): void => {
+		const existing = candidates.get(childThreadId);
+		if (!existing) {
+			candidates.set(childThreadId, candidate);
+			return;
+		}
+		if (candidate.source === 'collab' && existing.source === 'activity') {
+			candidates.set(childThreadId, candidate);
+		} else if (candidate.source === 'activity' && existing.source === 'activity' && candidate.started && !existing.started) {
+			candidates.set(childThreadId, candidate);
+		}
+	};
+
+	for (const codexTurn of thread.turns ?? []) {
+		for (const item of codexTurn.items ?? []) {
+			if (item.type === 'collabAgentToolCall') {
+				// A spawn row belongs to the sender thread. Never turn a child history row into a link for another parent.
+				if (item.tool !== 'spawnAgent' || item.senderThreadId !== thread.id) {
+					continue;
+				}
+				const description = item.prompt || undefined;
+				const agentName = item.model || 'codex';
+				const title = item.model || 'Subagent';
+				const seen = new Set<string>();
+				for (const childThreadId of item.receiverThreadIds) {
+					if (!childThreadId || childThreadId === thread.id || seen.has(childThreadId)) {
+						continue;
+					}
+					seen.add(childThreadId);
+					const toolCallId = codexSubagentToolCallId(context.parentChat, childThreadId);
+					remember(childThreadId, {
+						source: 'collab',
+						started: false,
+						link: {
+							parentChat: context.parentChat,
+							parentThreadId: thread.id,
+							parentTurnId: codexTurn.id,
+							childThreadId,
+							childChat: subagentChatUri(context.format, context.ownerSession, context.parentChat, toolCallId),
+							toolCallId,
+							title,
+							agentName,
+							...(description ? { description } : {}),
+						},
+					});
+				}
+				continue;
+			}
+
+			if (item.type !== 'subAgentActivity' || !item.agentThreadId || item.agentThreadId === thread.id) {
+				continue;
+			}
+			const toolCallId = codexSubagentToolCallId(context.parentChat, item.agentThreadId);
+			const agentName = basename(item.agentPath) || item.model || undefined;
+			remember(item.agentThreadId, {
+				source: 'activity',
+				started: item.kind === 'started',
+				link: {
+					parentChat: context.parentChat,
+					parentThreadId: thread.id,
+					parentTurnId: codexTurn.id,
+					childThreadId: item.agentThreadId,
+					childChat: subagentChatUri(context.format, context.ownerSession, context.parentChat, toolCallId),
+					toolCallId,
+					title: subagentChatTitle(undefined, agentName),
+					...(agentName ? { agentName } : {}),
+				},
+			});
+		}
+	}
+	return Array.from(candidates.values(), candidate => candidate.link);
+}
+
+function subagentResponsePart(link: ICodexSubagentLink): ToolCallResponsePart {
+	return {
+		kind: ResponsePartKind.ToolCall,
+		toolCall: {
+			status: ToolCallStatus.Completed,
+			toolCallId: link.toolCallId,
+			toolName: 'codex.spawnAgent',
+			displayName: 'Spawn agent',
+			invocationMessage: 'Spawning agent',
+			confirmed: ToolCallConfirmationReason.NotNeeded,
+			success: true,
+			pastTenseMessage: 'Spawned agent',
+			_meta: toToolCallMeta({
+				toolKind: 'subagent',
+				...(link.description ? { subagentDescription: link.description } : {}),
+				...(link.agentName ? { subagentAgentName: link.agentName } : {}),
+			}),
+			content: [{
+				type: ToolResultContentType.Subagent,
+				resource: link.childChat,
+				title: link.title,
+				...(link.agentName ? { agentName: link.agentName } : {}),
+				...(link.description ? { description: link.description } : {}),
+			}],
+		},
+	};
+}
+
+function replayTurnToTurn(codexTurn: CodexTurn, model: ModelSelection | undefined, rolloutCoordination: readonly ICodexThreadCoordinationCall[] | undefined, commands: ICodexReplayedCommand[] | undefined, subagents?: readonly ICodexSubagentLink[]): Turn | undefined {
 	let userText = '';
 	const userAttachments: MessageResourceAttachment[] = [];
 	const parts: ResponsePart[] = [];
@@ -198,6 +399,13 @@ function replayTurnToTurn(codexTurn: CodexTurn, model: ModelSelection | undefine
 					}));
 				}
 			}
+		} else if (item.type === 'reasoning') {
+			// Match the live mapper, which creates a part for each summary or text index.
+			for (const content of [...item.summary, ...item.content]) {
+				if (content.trim().length > 0) {
+					parts.push({ kind: ResponsePartKind.Reasoning, id: generateUuid(), content });
+				}
+			}
 		} else if (item.type === 'webSearch') {
 			parts.push(webSearchToolCallPart(item));
 		} else if (item.type === 'imageGeneration') {
@@ -224,10 +432,13 @@ function replayTurnToTurn(codexTurn: CodexTurn, model: ModelSelection | undefine
 			}
 			parts.push(compactionToolCallPart());
 		}
-		// Other item types (plan/reasoning/mcpToolCall/collabAgentToolCall/…)
+		// Other item types (plan/mcpToolCall/collabAgentToolCall/…)
 		// are not yet reconstructed in replay.
 	}
 	flushPreflight();
+	for (const link of subagents ?? []) {
+		parts.push(subagentResponsePart(link));
+	}
 	const legacyImages = extractLegacySnapshotImages(userText);
 	userText = legacyImages.text;
 	userAttachments.push(...legacyImages.attachments);

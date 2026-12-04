@@ -39,7 +39,7 @@ import { toToolCallMeta } from '../../common/meta/agentToolCallMeta.js';
 import { AgentSdkSetupChannel } from '../agentSdkSetupChannel.js';
 import { CODEX_ACCOUNT_META_KEY, CODEX_ACCOUNT_REFRESH_REQUEST_KEY, CODEX_ACCOUNT_SIGN_IN_REQUEST_KEY, CODEX_ACCOUNT_SIGN_OUT_REQUEST_KEY, type ICodexAccountInfo } from '../../common/codexAccount.js';
 import { getReasoningEffortDescription, getReasoningEffortLabel, resolveDefaultReasoningEffort } from '../../common/reasoningEffort.js';
-import { AgentChatMigrationDeferred, type AgentChatMigrationResult, AgentSession, fixedChatOwnerRef, resolveSessionBackedStorage, type IAgentChatOwnerRef, AgentSignal, AgentWorkingDirectoryChangedError, CODEX_AGENT_PROVIDER_ID, IActiveClient, IAgent, IAgentChatConfigCompletionsParams, IAgentChatContext, IAgentChatDataChange, IAgentChatHistoryChange, IAgentChatMetadata, type IAgentChatMetadataOptions, IAgentChats, IAgentCreateChatForkSource, IAgentCreateChatResult, IAgentCreateChatOptions, IAgentDescriptor, IAgentDiscoveredChat, IAgentListedChat, IAgentMaterializeChatEvent, IAgentModelInfo, type IAgentPrepareChatResult, IAgentResolveChatConfigParams, IAgentSpawnChatEvent, IMcpNotification, resolveAgentChatContext, resolveAgentHostInstructions, type AgentProvider, type AuthenticateParams } from '../../common/agent.js';
+import { AgentChatMigrationDeferred, type AgentChatMigrationResult, AgentSession, fixedChatOwnerRef, resolveSessionBackedStorage, type IAgentChatOwnerRef, AgentSignal, AgentWorkingDirectoryChangedError, CODEX_AGENT_PROVIDER_ID, IActiveClient, IAgent, IAgentChatConfigCompletionsParams, IAgentChatContext, IAgentChatDataChange, IAgentChatHistoryChange, IAgentChatMetadata, type IAgentChatMetadataOptions, IAgentChats, IAgentCreateChatForkSource, IAgentCreateChatResult, IAgentCreateChatOptions, IAgentDescriptor, IAgentDiscoveredChat, IAgentListedChat, IAgentMaterializeChatEvent, IAgentModelInfo, type IAgentPrepareChatResult, IAgentResolveChatConfigParams, IAgentSpawnChatEvent, IMcpNotification, resolveAgentChatContext, resolveAgentHostInstructions, resolveSubagentChatParent, type IAgentSpawnedChatParent, type AgentProvider, type AuthenticateParams } from '../../common/agent.js';
 import { AgentHostCodexAgentBinaryArgsEnvVar, AgentHostCodexAgentCodexHomeEnvVar, AgentHostCodexTurnEditsWaitMsEnvVar } from '../../common/agentService.js';
 import { SessionConfigKey } from '../../common/sessionConfigKeys.js';
 import { AHP_AUTH_REQUIRED, ProtocolError } from '../../common/state/sessionProtocol.js';
@@ -104,7 +104,7 @@ import { unwrapShellInvocation } from './codexShellCommand.js';
 import { planForkedTurnIdMap, resolveForkBoundary } from './codexForkPlan.js';
 import { resolveCodexInput } from './codexPromptResolver.js';
 import { buildUserInputRequest, emptyUserInputResponse, userInputResponseFromAnswers } from './codexUserInputMapper.js';
-import { replayThreadToTurns, type ICodexReplayedCommand } from './codexReplayMapper.js';
+import { collectCodexSubagentLinks, replayThreadToTurns, type ICodexReplayedCommand, type ICodexSubagentLink } from './codexReplayMapper.js';
 import { codexRetainedCommandOutputContent, shouldRetainCodexCommandOutput } from './codexTerminalOutput.js';
 import { storeCodexTurnDiffs } from './codexTurnDiff.js';
 import { CodexTurnDiffTracker } from './codexTurnDiffTracker.js';
@@ -1324,6 +1324,8 @@ export class CodexAgent extends Disposable implements IAgent {
 	private _copilotModels: readonly IAgentModelInfo[] = [];
 	private _codexModels: readonly IAgentModelInfo[] = [];
 	private readonly _metadataStore: CodexSessionMetadataStore;
+	/** Historical child routes discovered from native parent transcripts, keyed by the deterministic child chat. */
+	private readonly _subagentLinksByChildChat = new Map<string, ICodexSubagentLink>();
 	private _lastSignInRequest: string | undefined;
 	private _lastSignOutRequest: string | undefined;
 	private readonly _worktree: IAgentHostWorktreePendingState;
@@ -6909,6 +6911,7 @@ export class CodexAgent extends Disposable implements IAgent {
 
 	private async _disposeChat(chat: URI, context: URI | IAgentChatContext): Promise<void> {
 		this._chatHistoryWatches.deleteAndDispose(chat.toString());
+		this._forgetSubagentLinks(chat);
 		const operationContext = resolveAgentChatContext(context, chat);
 		const runtimeSession = this._resolveConversationSession(chat, operationContext);
 		this._removeActiveClientHandlesForChat(chat);
@@ -7307,6 +7310,10 @@ export class CodexAgent extends Disposable implements IAgent {
 	 */
 	private async _getChatMessages(chat: URI, context: URI | IAgentChatContext): Promise<readonly Turn[]> {
 		const operationContext = resolveAgentChatContext(context, chat);
+		const subagentParent = resolveSubagentChatParent(operationContext);
+		if (subagentParent) {
+			return this._getSubagentChatMessages(chat, operationContext, subagentParent);
+		}
 		const sessionUri = this._resolveConversationSession(chat, operationContext);
 		if (!sessionUri) {
 			return [];
@@ -7315,9 +7322,21 @@ export class CodexAgent extends Disposable implements IAgent {
 		if (!read) {
 			return [];
 		}
+		const owner = operationContext.owner.get();
 		const commands: ICodexReplayedCommand[] = [];
-		const turns = replayThreadToTurns(read.thread, toRolloutTurnModels(read.rolloutMetadata), read.rolloutMetadata?.threadCoordinationByTurnId, commands);
-		await this._restoreRetainedCommandOutputs(operationContext.resource, operationContext.owner.get(), chat, commands);
+		const subagents = collectCodexSubagentLinks(read.thread, {
+			parentChat: chat.toString(),
+			ownerSession: owner.toString(),
+			format: operationContext.owner.getSubagentChatUriFormat(),
+		});
+		this._rememberSubagentLinks(subagents);
+		const turns = replayThreadToTurns(read.thread, {
+			modelsByTurnId: toRolloutTurnModels(read.rolloutMetadata),
+			coordinationByTurnId: read.rolloutMetadata?.threadCoordinationByTurnId,
+			commands,
+			subagents,
+		});
+		await this._restoreRetainedCommandOutputs(operationContext.resource, owner, chat, commands);
 		const session = this._sessions.get(AgentSession.id(sessionUri));
 		if (session) {
 			this._chatHistorySnapshots.set(session, { thread: read.thread, turns });
@@ -7326,6 +7345,68 @@ export class CodexAgent extends Disposable implements IAgent {
 			}
 		}
 		return turns;
+	}
+
+	private async _getSubagentChatMessages(chat: URI, context: IAgentChatContext, parent: IAgentSpawnedChatParent): Promise<readonly Turn[]> {
+		const parentChat = parent.chat.toString();
+		const childChat = chat.toString();
+		let link = this._subagentLinksByChildChat.get(childChat);
+		if (!link || link.parentChat !== parentChat || link.toolCallId !== parent.toolCallId) {
+			link = await this._discoverSubagentLink(chat, parent, context);
+		}
+		if (!link || link.childChat !== childChat || link.parentChat !== parentChat || link.toolCallId !== parent.toolCallId) {
+			return [];
+		}
+		return this._readSubagentThread(chat, link, context);
+	}
+
+	/** Recovers a route from the parent transcript when the child chat is opened without a prior parent-history read. */
+	private async _discoverSubagentLink(chat: URI, parent: IAgentSpawnedChatParent, context: IAgentChatContext): Promise<ICodexSubagentLink | undefined> {
+		const parentThread = await this._readSubagentParentThread(parent.chat);
+		if (!parentThread) {
+			return undefined;
+		}
+		const links = collectCodexSubagentLinks(parentThread, {
+			parentChat: parent.chat.toString(),
+			ownerSession: context.owner.get().toString(),
+			format: context.owner.getSubagentChatUriFormat(),
+		});
+		this._rememberSubagentLinks(links);
+		return links.find(link => link.childChat === chat.toString() && link.parentChat === parent.chat.toString() && link.toolCallId === parent.toolCallId);
+	}
+
+	/** Reads a historical first-level parent's native thread through its normal runtime binding. */
+	private async _readSubagentParentThread(parentChat: URI): Promise<Thread | undefined> {
+		const parentSession = this._resolveConversationSession(parentChat);
+		return parentSession ? (await this._readSession(parentSession))?.thread : undefined;
+	}
+
+	/** Lazily reads an exact native child thread after validating the host chat and native parent edge. */
+	private async _readSubagentThread(chat: URI, link: ICodexSubagentLink, context: IAgentChatContext): Promise<readonly Turn[]> {
+		const read = await this._readSession(AgentSession.uri(this.id, link.childThreadId));
+		if (!read || read.thread.id !== link.childThreadId
+			|| (read.thread.parentThreadId !== null && read.thread.parentThreadId !== undefined && read.thread.parentThreadId !== link.parentThreadId)) {
+			return [];
+		}
+		const commands: ICodexReplayedCommand[] = [];
+		const turns = replayThreadToTurns(read.thread, { commands, segmentSubagentTurns: true });
+		await this._restoreRetainedCommandOutputs(context.resource, context.owner.get(), chat, commands);
+		return turns;
+	}
+
+	private _rememberSubagentLinks(links: readonly ICodexSubagentLink[]): void {
+		for (const link of links) {
+			this._subagentLinksByChildChat.set(link.childChat, link);
+		}
+	}
+
+	private _forgetSubagentLinks(chat: URI): void {
+		const key = chat.toString();
+		for (const [childChat, link] of this._subagentLinksByChildChat) {
+			if (childChat === key || link.parentChat === key) {
+				this._subagentLinksByChildChat.delete(childChat);
+			}
+		}
 	}
 
 	/**
@@ -7402,9 +7483,21 @@ export class CodexAgent extends Disposable implements IAgent {
 		const rolloutMetadata = this._chatHistoryRolloutMetadata.get(session);
 		const changed = read.thread.turns.filter(turn => !hostTurnIds.has(turn.id) && !equals(previousRaw.get(turn.id), turn));
 		const commands: ICodexReplayedCommand[] = [];
-		const changedTurns = replayThreadToTurns({ ...read.thread, turns: changed }, toRolloutTurnModels(rolloutMetadata), rolloutMetadata?.threadCoordinationByTurnId, commands);
+		const owner = session.owner.get();
+		const subagents = collectCodexSubagentLinks(read.thread, {
+			parentChat: chat.toString(),
+			ownerSession: owner.toString(),
+			format: session.owner.getSubagentChatUriFormat(),
+		});
+		this._rememberSubagentLinks(subagents);
+		const changedTurns = replayThreadToTurns({ ...read.thread, turns: changed }, {
+			modelsByTurnId: toRolloutTurnModels(rolloutMetadata),
+			coordinationByTurnId: rolloutMetadata?.threadCoordinationByTurnId,
+			commands,
+			subagents,
+		});
 		if (session.chatStorage) {
-			await this._restoreRetainedCommandOutputs(session.chatStorage, session.owner.get(), chat, commands);
+			await this._restoreRetainedCommandOutputs(session.chatStorage, owner, chat, commands);
 		}
 		if (session.currentTurnId || session.disposed || connectionGeneration !== this._connectionGeneration
 			|| this._chatHistoryWatches.get(chat.toString()) !== watch || this._isShuttingDown) {
@@ -9250,6 +9343,7 @@ export class CodexAgent extends Disposable implements IAgent {
 		this._configScopeByChat.clear();
 		this._subagentsByThreadId.clear();
 		this._childTurnDiffOwners.clear();
+		this._subagentLinksByChildChat.clear();
 		this._sessionMcpDiscoveries.clear();
 		this._pendingMcpStartupStatuses.clear();
 		this._mcpInventory.clear();

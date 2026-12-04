@@ -52,6 +52,54 @@ suite('codexReplayMapper', () => {
 		assert.strictEqual((part as { content: string }).content, 'hello back');
 	});
 
+	test('restores reasoning in item order within the correct child turn segment', () => {
+		const turns = replayThreadToTurns(upcastPartial<Thread>({
+			id: 'child-thread',
+			turns: [{
+				id: 'child-turn',
+				rootTurnId: null,
+				itemsView: 'full',
+				status: 'completed',
+				error: null,
+				startedAt: null, completedAt: null, durationMs: null,
+				items: [
+					{ type: 'userMessage', clientId: null, id: 'u1', content: [{ type: 'text', text: 'Initial request', text_elements: [] }] },
+					{ type: 'reasoning', id: 'r1', summary: [], content: ['Initial reasoning'] },
+					{ type: 'userMessage', clientId: null, id: 'u2', content: [{ type: 'text', text: 'Follow-up request', text_elements: [] }] },
+					{ type: 'reasoning', id: 'r2', summary: ['Summary', ''], content: ['Before the tool', '  '] },
+					{
+						type: 'commandExecution', id: 'command-1', pluginId: null, scriptPath: null,
+						command: 'printf child', cwd: '/tmp', processId: null,
+						source: 'agent', status: 'completed',
+						commandActions: [], aggregatedOutput: 'child', exitCode: 0, durationMs: 5,
+					},
+					{ type: 'reasoning', id: 'r3', summary: [], content: ['  After the tool  '] },
+					{ type: 'agentMessage', id: 'a1', text: 'Final answer', phase: 'final_answer', memoryCitation: null, moderation: null, delivery: null, questions: null },
+				],
+			}],
+		}), { segmentSubagentTurns: true });
+
+		assert.deepStrictEqual(turns.map(turn => ({
+			message: turn.message.text,
+			parts: turn.responseParts.map(part => part.kind === ResponsePartKind.Reasoning || part.kind === ResponsePartKind.Markdown
+				? [part.kind, part.content] : [part.kind]),
+		})), [{
+			message: 'Initial request',
+			parts: [[ResponsePartKind.Reasoning, 'Initial reasoning']],
+		}, {
+			message: 'Follow-up request',
+			parts: [
+				[ResponsePartKind.Reasoning, 'Summary'],
+				[ResponsePartKind.Reasoning, 'Before the tool'],
+				[ResponsePartKind.ToolCall],
+				[ResponsePartKind.Reasoning, '  After the tool  '],
+				[ResponsePartKind.Markdown, 'Final answer'],
+			],
+		}]);
+		const reasoningParts = turns.flatMap(turn => turn.responseParts.filter(part => part.kind === ResponsePartKind.Reasoning));
+		assert.strictEqual(new Set(reasoningParts.map(part => part.id)).size, reasoningParts.length, 'each reasoning entry has its own part identity');
+	});
+
 	test('restores localImage user input as an image attachment', () => {
 		const imagePath = '/data/agentSessionData/session/attachments/id/Pasted Image.png';
 		const turns = replayThreadToTurns({
@@ -138,7 +186,7 @@ suite('codexReplayMapper', () => {
 				error: null,
 				startedAt: null, completedAt: null, durationMs: null,
 			}],
-		} as never, new Map([['turn_a', model]]));
+		} as never, { modelsByTurnId: new Map([['turn_a', model]]) });
 
 		assert.deepStrictEqual({
 			messageModel: turns[0].message.model,
@@ -314,7 +362,7 @@ suite('codexReplayMapper', () => {
 				completedAt: null,
 				durationMs: null,
 			}],
-		} as never, undefined, new Map([
+		} as never, { coordinationByTurnId: new Map([
 			['turn-create', [{
 				toolName: SessionServerToolName.CreateSession,
 				targetThreadId,
@@ -327,7 +375,7 @@ suite('codexReplayMapper', () => {
 				openLink: `agent-host-session://codex/${targetThreadId}`,
 				toolInput: { prompt: 'foo' },
 			}]],
-		]));
+		]) });
 
 		assert.deepStrictEqual(turns.map(turn => ({
 			markdown: turn.responseParts.filter(part => part.kind === ResponsePartKind.Markdown).map(part => part.content),
@@ -386,12 +434,12 @@ suite('codexReplayMapper', () => {
 				completedAt: null,
 				durationMs: null,
 			}],
-		} as never, undefined, new Map([['turn-a', [{
+		} as never, { coordinationByTurnId: new Map([['turn-a', [{
 			toolName: SessionServerToolName.CreateSession,
 			targetThreadId,
 			openLink: `agent-host-session://codex/${targetThreadId}`,
 			toolInput: { prompt: 'Remember capybara' },
-		}]]]));
+		}]]]) });
 
 		assert.deepStrictEqual({
 			tools: turns[0].responseParts
@@ -881,7 +929,7 @@ suite('codexReplayMapper', () => {
 				status: 'completed' as never,
 				error: null, startedAt: null, completedAt: null, durationMs: null,
 			}],
-		} as never, undefined, undefined, commands);
+		} as never, { commands });
 
 		assert.deepStrictEqual({
 			toolCallIds: turns[0].responseParts.map(part => part.kind === ResponsePartKind.ToolCall ? part.toolCall.toolCallId : undefined),
